@@ -4,58 +4,37 @@ LSP client registration for Wren Language Server.
 
 from __future__ import annotations
 
-import json
 import shutil
-import urllib.request
 from pathlib import Path
 
 import sublime
 import sublime_plugin
 from LSP.plugin import ClientConfig, LspPlugin, OnPreStartContext
+from lsp_utils import (
+    InstallDirectory,
+    PlatformAssets,
+    download_and_extract_github_asset,
+    fetch_latest_github_release_tag,
+    select_platform_asset,
+)
 
 REPO = "jossephus/wren-lsp"
-REQUEST_TIMEOUT = 30
+ASSETS: PlatformAssets = {
+    "linux-arm64": "wren-lsp-linux-aarch64",
+    "linux-x64": "wren-lsp-linux-x86_64",
+    "osx-arm64": "wren-lsp-macos-aarch64",
+    "osx-x64": "wren-lsp-macos-x86_64",
+    "windows-arm64": "wren-lsp-windows-aarch64.exe",
+    "windows-x64": "wren-lsp-windows-x86_64.exe",
+}
 
 
 def get_binary_name() -> str:
     return "wren-lsp.exe" if sublime.platform() == "windows" else "wren-lsp"
 
 
-def get_platform_asset() -> str | None:
-    platform_map = {
-        ("linux", "x64"): "wren-lsp-linux-x86_64",
-        ("linux", "arm64"): "wren-lsp-linux-aarch64",
-        ("osx", "x64"): "wren-lsp-macos-x86_64",
-        ("osx", "arm64"): "wren-lsp-macos-aarch64",
-        ("windows", "x64"): "wren-lsp-windows-x86_64.exe",
-        ("windows", "arm64"): "wren-lsp-windows-aarch64.exe",
-    }
-    return platform_map.get((sublime.platform(), sublime.arch()))
-
-
-def fetch_latest_release() -> dict:
-    url = f"https://api.github.com/repos/{REPO}/releases/latest"
-    req = urllib.request.Request(url)
-    req.add_header("User-Agent", "wren-lsp-sublime")
-    req.add_header("Accept", "application/vnd.github.v3+json")
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
-        return json.loads(response.read().decode('utf-8'))
-
-
-def download_binary(download_url: str, binary_path: Path) -> None:
-    temp_path = binary_path.with_suffix('.tmp')
-    req = urllib.request.Request(download_url)
-    req.add_header("User-Agent", "wren-lsp-sublime")
-    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as response:
-        temp_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(temp_path, 'wb') as f:
-            while chunk := response.read(8192):
-                f.write(chunk)
-    if binary_path.exists():
-        binary_path.unlink()
-    temp_path.rename(binary_path)
-    if sublime.platform() != 'windows':
-        binary_path.chmod(0o755)
+def fetch_latest_release_tag() -> str:
+    return fetch_latest_github_release_tag(REPO)
 
 
 class WrenLsp(LspPlugin):
@@ -63,7 +42,9 @@ class WrenLsp(LspPlugin):
     @classmethod
     def on_pre_start_async(cls, context: OnPreStartContext) -> None:
         if cls.needs_update_or_installation(context.configuration):
-            cls.install_or_update()
+            # Keep the version that a previous release of this package downloaded.
+            cls.install_or_update(cls.installed_version() if cls.legacy_binary_path().exists() else None)
+        cls.remove_legacy_installation()
         context.variables["binary_path"] = cls.binary_path()
 
     @classmethod
@@ -71,15 +52,31 @@ class WrenLsp(LspPlugin):
         return cls.plugin_storage_path
 
     @classmethod
-    def downloaded_binary_path(cls) -> Path:
+    def legacy_binary_path(cls) -> Path:
+        """The binary that previous releases downloaded directly into the package storage."""
         return cls.storage_path() / get_binary_name()
+
+    @classmethod
+    def install_dir(cls, version: str) -> InstallDirectory:
+        return InstallDirectory(cls.storage_path(), "server", version, select_platform_asset(ASSETS))
+
+    @classmethod
+    def downloaded_binary_path(cls) -> Path | None:
+        """The downloaded binary of the installed version, if any. Records that the installation is in use."""
+        version = cls.installed_version()
+        if not version:
+            return None
+        install_dir = cls.install_dir(version)
+        if not install_dir.is_installed():
+            return None
+        return install_dir.install(lambda path: cls.download(version, path)) / get_binary_name()
 
     @classmethod
     def installed_version(cls) -> str | None:
         version_file = cls.storage_path() / "version.txt"
         try:
             if version_file.exists():
-                return version_file.read_text().strip()
+                return version_file.read_text().strip() or None
         except Exception as e:
             print(f"WrenLSP: failed reading version.txt: {e}")
         return None
@@ -92,44 +89,45 @@ class WrenLsp(LspPlugin):
 
     @classmethod
     def needs_update_or_installation(cls, configuration: ClientConfig) -> bool:
-        if cls.downloaded_binary_path().exists():
+        if cls.downloaded_binary_path():
             return False
+        if cls.legacy_binary_path().exists():
+            return True  # Download it again into a directory per version.
         if shutil.which("wren-lsp"):
             return False
         return bool(configuration.settings.get("auto_download", True))
 
     @classmethod
-    def install_or_update(cls) -> None:
-        asset_name = get_platform_asset()
-        if not asset_name:
-            raise Exception(f"Unsupported platform: {sublime.platform()}-{sublime.arch()}")
-
-        release = fetch_latest_release()
-        version = release.get('tag_name') or "unknown"
-        if not release.get('assets'):
-            raise Exception("Latest release has no assets")
-
-        download_url = None
-        for asset in release['assets']:
-            if asset['name'] == asset_name:
-                download_url = asset['browser_download_url']
-                break
-
-        if not download_url:
-            raise Exception(f"No binary for platform: {sublime.platform()}-{sublime.arch()}")
-
-        download_binary(download_url, cls.downloaded_binary_path())
+    def install_or_update(cls, version: str | None = None) -> None:
+        """Install the given version, or the latest one, and record it as the installed version."""
+        if not version or version == "unknown":
+            version = fetch_latest_release_tag()
+        cls.install_dir(version).install(lambda path: cls.download(version, path))
         cls.save_installed_version(version)
+
+    @classmethod
+    def download(cls, version: str, path: Path) -> None:
+        binary_name = get_binary_name()
+        download_and_extract_github_asset(
+            REPO, version, select_platform_asset(ASSETS), path, filename=binary_name, executables=[binary_name]
+        )
+
+    @classmethod
+    def remove_legacy_installation(cls) -> None:
+        try:
+            cls.legacy_binary_path().unlink()
+        except OSError:
+            pass  # Already removed, or still in use (on Windows) and retried on the next start.
 
     @classmethod
     def binary_path(cls) -> str:
         binary_path = cls.downloaded_binary_path()
-        if binary_path.exists():
+        if binary_path:
             return str(binary_path)
         wren_lsp_in_path = shutil.which("wren-lsp")
         if wren_lsp_in_path:
             return wren_lsp_in_path
-        return str(binary_path)
+        return get_binary_name()
 
 
 class WrenLspUpdateCommand(sublime_plugin.ApplicationCommand):
@@ -141,14 +139,13 @@ class WrenLspUpdateCommand(sublime_plugin.ApplicationCommand):
         try:
             sublime.status_message("WrenLSP: Checking for updates...")
             installed = WrenLsp.installed_version()
-            release = fetch_latest_release()
-            latest = release.get('tag_name')
+            latest = fetch_latest_release_tag()
 
-            if installed == latest:
+            if installed == latest and WrenLsp.downloaded_binary_path():
                 sublime.message_dialog(f"WrenLSP: Already up to date ({latest})")
                 return
 
-            WrenLsp.install_or_update()
+            WrenLsp.install_or_update(latest)
             msg = f"WrenLSP: Updated from {installed or 'unknown'} to {latest}. Restart LSP to apply."
             sublime.message_dialog(msg)
         except Exception as e:
